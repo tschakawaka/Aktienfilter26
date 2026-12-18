@@ -1,3 +1,4 @@
+import html
 import importlib.metadata
 import re
 import time
@@ -14,29 +15,290 @@ from finvizfinance.quote import finvizfinance
 from finvizfinance.screener.overview import Overview
 
 # Seitenkonfiguration
-st.set_page_config(page_title="AI Stock Screener 2026 (Live)", page_icon="📈", layout="wide")
+st.set_page_config(
+    page_title="AI Stock Screener 2026",
+    page_icon="📈",
+    layout="wide",
+    initial_sidebar_state="auto",
+)
 
 
 class _TransientFetchError(Exception):
     """Wird bei temporären Yahoo/Netzwerk-Fehlern geworfen, damit Streamlit Fehler nicht cached."""
 
 
+def inject_mobile_css():
+    css = """
+    <style>
+    /* Kompaktere Raender am Smartphone */
+    @media (max-width: 768px) {
+        .block-container {
+            padding-top: 1.1rem !important;
+            padding-left: 0.75rem !important;
+            padding-right: 0.75rem !important;
+            padding-bottom: 2rem !important;
+        }
+        h1 { font-size: 1.45rem !important; line-height: 1.25 !important; }
+        h3 { font-size: 1.15rem !important; }
+    }
+
+    /* Disclaimer Banner */
+    .disclaimer-box {
+        background: rgba(255, 77, 77, 0.10);
+        border: 1px solid rgba(255, 77, 77, 0.35);
+        border-left: 5px solid #ff4d4d;
+        border-radius: 10px;
+        padding: 10px 12px;
+        margin-bottom: 14px;
+    }
+    .disclaimer-text {
+        color: #d93025;
+        font-style: italic;
+        font-weight: 700;
+        font-size: 0.85rem;
+        line-height: 1.35;
+        margin: 0;
+    }
+
+    /* Filter-Pills Header */
+    .filter-summary {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+        margin-bottom: 14px;
+    }
+    .filter-pill {
+        background: var(--secondary-background-color);
+        border: 1px solid rgba(128, 128, 128, 0.25);
+        border-radius: 999px;
+        padding: 3px 10px;
+        font-size: 0.75rem;
+        opacity: 0.9;
+    }
+
+    /* Responsive 4er -> 2x2 KPI Grid */
+    .kpi-grid {
+        display: grid;
+        grid-template-columns: repeat(4, 1fr);
+        gap: 10px;
+        margin: 12px 0 16px 0;
+    }
+    @media (max-width: 768px) {
+        .kpi-grid {
+            grid-template-columns: repeat(2, 1fr);
+            gap: 8px;
+        }
+    }
+    .kpi-box {
+        background: var(--secondary-background-color);
+        border: 1px solid rgba(128, 128, 128, 0.22);
+        border-radius: 14px;
+        padding: 10px 12px;
+    }
+    .kpi-label {
+        font-size: 0.72rem;
+        opacity: 0.7;
+        margin-bottom: 2px;
+        text-transform: uppercase;
+        letter-spacing: 0.03em;
+    }
+    .kpi-value {
+        font-size: 1.25rem;
+        font-weight: 800;
+        line-height: 1.2;
+    }
+    .kpi-sub {
+        font-size: 0.72rem;
+        opacity: 0.65;
+        margin-top: 2px;
+    }
+
+    /* Smartphone Stock Card */
+    .stock-card {
+        background: var(--secondary-background-color);
+        border: 1px solid rgba(128, 128, 128, 0.22);
+        border-radius: 16px;
+        padding: 14px 15px;
+        margin-bottom: 12px;
+        box-shadow: 0 4px 14px rgba(0, 0, 0, 0.05);
+    }
+    .stock-card.bullish {
+        border-left: 5px solid #16a34a;
+    }
+    .stock-card.neutral {
+        border-left: 5px solid #64748b;
+    }
+    .card-top {
+        display: flex;
+        justify-content: space-between;
+        align-items: flex-start;
+        gap: 8px;
+        margin-bottom: 10px;
+    }
+    .card-ticker-row {
+        display: flex;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: 6px;
+    }
+    .card-ticker {
+        font-size: 1.2rem;
+        font-weight: 800;
+        letter-spacing: 0.02em;
+    }
+    .card-sector {
+        font-size: 0.72rem;
+        padding: 2px 8px;
+        border-radius: 999px;
+        background: rgba(59, 130, 246, 0.14);
+        color: #3b82f6;
+        font-weight: 600;
+    }
+    .card-company {
+        font-size: 0.85rem;
+        opacity: 0.82;
+        margin-top: 2px;
+    }
+    .status-badge {
+        font-size: 0.72rem;
+        font-weight: 700;
+        padding: 4px 9px;
+        border-radius: 999px;
+        white-space: nowrap;
+    }
+    .status-bull {
+        background: rgba(22, 163, 74, 0.15);
+        color: #16a34a;
+        border: 1px solid rgba(22, 163, 74, 0.35);
+    }
+    .status-neut {
+        background: rgba(100, 116, 139, 0.16);
+        color: #94a3b8;
+        border: 1px solid rgba(100, 116, 139, 0.35);
+    }
+
+    /* 6er -> 3x2 Metrik-Grid auf der Karte */
+    .card-metrics {
+        display: grid;
+        grid-template-columns: repeat(6, 1fr);
+        gap: 8px;
+        margin-bottom: 10px;
+    }
+    @media (max-width: 768px) {
+        .card-metrics {
+            grid-template-columns: repeat(3, 1fr);
+            gap: 6px;
+        }
+    }
+    .metric-cell {
+        background: var(--background-color);
+        border: 1px solid rgba(128, 128, 128, 0.15);
+        border-radius: 10px;
+        padding: 6px 8px;
+    }
+    .metric-lbl {
+        font-size: 0.67rem;
+        opacity: 0.65;
+        text-transform: uppercase;
+    }
+    .metric-val {
+        font-size: 0.92rem;
+        font-weight: 700;
+        margin-top: 1px;
+    }
+
+    /* Wachstums-Leiste */
+    .growth-row {
+        display: grid;
+        grid-template-columns: repeat(2, 1fr);
+        gap: 8px;
+        margin-bottom: 10px;
+    }
+    @media (max-width: 480px) {
+        .growth-row {
+            grid-template-columns: 1fr;
+            gap: 6px;
+        }
+    }
+    .growth-pill {
+        background: var(--background-color);
+        border: 1px solid rgba(128, 128, 128, 0.15);
+        border-radius: 10px;
+        padding: 6px 10px;
+        font-size: 0.78rem;
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+    }
+
+    /* Footer Tags & Quick Links */
+    .card-footer {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: 6px;
+        padding-top: 8px;
+        border-top: 1px solid rgba(128, 128, 128, 0.16);
+        font-size: 0.74rem;
+    }
+    .badge-row {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 5px;
+    }
+    .mini-badge {
+        padding: 2px 7px;
+        border-radius: 6px;
+        background: rgba(128, 128, 128, 0.12);
+        font-weight: 600;
+    }
+    .mini-badge.good {
+        background: rgba(22, 163, 74, 0.14);
+        color: #16a34a;
+    }
+    .ext-links {
+        display: flex;
+        gap: 6px;
+    }
+    .ext-link {
+        text-decoration: none !important;
+        padding: 3px 8px;
+        border-radius: 6px;
+        background: rgba(59, 130, 246, 0.12);
+        color: #3b82f6 !important;
+        font-weight: 600;
+        font-size: 0.72rem;
+    }
+    </style>
+    """
+    st.markdown("\n".join(line.strip() for line in css.splitlines()), unsafe_allow_html=True)
+
+
+inject_mobile_css()
+
 # 🔴 Roter, kursiver Disclaimer ganz oben
 st.markdown(
-    """
-    <div style="background-color: #ffe6e6; padding: 10px; border-radius: 5px; border-left: 5px solid #ff4d4d; margin-bottom: 20px;">
-        <p style="color: #cc0000; font-style: italic; font-weight: bold; margin: 0;">
-            ⚠️ Achtung, ist nur eine Testumgebung von Mag. Ralph Gollner, der erstmals einen KI-Agent aufgesetzt hat. Alle Angaben ohne Gewähr und keine Aktienempfehlung(en)!
-        </p>
-    </div>
-    """,
+    '<div class="disclaimer-box"><p class="disclaimer-text">'
+    "⚠️ Achtung, ist nur eine Testumgebung von Mag. Ralph Gollner, der erstmals einen KI-Agent aufgesetzt hat. "
+    "Alle Angaben ohne Gewähr und keine Aktienempfehlung(en)!"
+    "</p></div>",
     unsafe_allow_html=True,
 )
 
-st.title("🤖 Live AI-Agent: Reiner Echtzeit-Screener (ohne Anker-Liste)")
+st.title("🤖 Live AI-Agent Screener")
 st.markdown(
-    "**Harte Filter:** Market Cap **> $4B** | 6M-Perf > 0% | 3J-Umsatz- & Gewinn-CAGR **> 5% p.a.** | "
-    "**ROIC > 15%** | **OCF > 0** | **EV/OCF < 35** | **Forward PE < Limit** | **Kurs > SMA-200** | **Piotroski ≥ 7**"
+    '<div class="filter-summary">'
+    '<span class="filter-pill">MCap &gt; $4B</span>'
+    '<span class="filter-pill">6M Perf &gt; 0%</span>'
+    '<span class="filter-pill">3J CAGR &gt; 5%</span>'
+    '<span class="filter-pill">ROIC &gt; 15%</span>'
+    '<span class="filter-pill">OCF &gt; 0</span>'
+    '<span class="filter-pill">EV/OCF &lt; 35</span>'
+    '<span class="filter-pill">Kurs &gt; SMA200</span>'
+    '<span class="filter-pill">Piotroski ≥ 7</span>'
+    "</div>",
+    unsafe_allow_html=True,
 )
 
 try:
@@ -63,7 +325,6 @@ relax_finviz_prefilter = st.sidebar.checkbox(
     value=False,
 )
 validate_gf = st.sidebar.checkbox("🔍 GuruFocus F-Score Live-Check (langsam)", value=False)
-simple_table = st.sidebar.checkbox("📋 Einfache Tabellen-Ansicht (Fallback)", value=False)
 
 if st.sidebar.button("🔄 Cache leeren & Live neu scannen", type="primary"):
     st.cache_data.clear()
@@ -149,10 +410,6 @@ def parse_mcap_to_billions(val) -> float:
 
 @st.cache_data(ttl=86400)
 def fetch_glassdoor_universe():
-    """
-    Versucht den Live-Abruf von Glassdoor; nutzt bei Cloudflare-Blockade (HTTP 403)
-    automatisch das verifizierte offizielle 2026er Jahresranking (U.S. Best Places to Work 2026).
-    """
     url = "https://www.glassdoor.com/Award/Best-Places-to-Work-LST_KQ0,19.htm"
     try:
         resp = requests.get(
@@ -198,7 +455,6 @@ def fetch_gurufocus_piotroski(ticker: str):
 
 @st.cache_data(ttl=86400)
 def get_fx_rate(from_curr: str, to_curr: str) -> float:
-    """Rechnet Berichtswaehrung in Handelswaehrung um (wichtig fuer internationale ADRs)."""
     if not from_curr or not to_curr or from_curr == to_curr:
         return 1.0
     try:
@@ -231,10 +487,6 @@ def _resolve_mcap_order(fscreen) -> str:
 
 @st.cache_data(ttl=1800)
 def fetch_finviz_prefiltered(limit: int, relaxed: bool = False):
-    """
-    Holt dynamisch US-Aktien (exkl. Fonds) von Finviz mit automatischem Overview-Fallback,
-    falls screener.from_url einen Filtercode ablehnt.
-    """
     if relaxed:
         finviz_url = (
             "https://finviz.com/screener.ashx?v=111"
@@ -286,7 +538,6 @@ def fetch_finviz_prefiltered(limit: int, relaxed: bool = False):
 
 @st.cache_data(ttl=3600)
 def fetch_finviz_quote_meta(ticker: str) -> dict:
-    """Separat gecachte Finviz-Einzelaktien-Abfrage fuer Forward P/E, MCap Cross-Check & MOAT ETF."""
     meta = {"fwd_pe": None, "mcap_b": 0.0, "moat_etf": "NEIN"}
     try:
         fq = finvizfinance(ticker)
@@ -306,10 +557,6 @@ def fetch_finviz_quote_meta(ticker: str) -> dict:
 
 @st.cache_data(ttl=3600)
 def fetch_yahoo_bundle(ticker: str) -> dict:
-    """
-    Laedt Yahoo-Finance-Daten inklusive fast_info (funktioniert oft auch dann, wenn stock.info leer bleibt).
-    Wirft _TransientFetchError bei Totalausfall, damit Fehler NICHT gecacht werden.
-    """
     last_err = None
     for attempt in range(2):
         try:
@@ -363,11 +610,9 @@ def fetch_yahoo_bundle(ticker: str) -> dict:
 
 
 def clean_statement_df(df: pd.DataFrame) -> pd.DataFrame:
-    """Entfernt leere/Stub-Spalten und sortiert absteigend (Spalte 0 = neuestes gueltiges Jahr)."""
     if df is None or df.empty:
         return pd.DataFrame()
     df_clean = df.dropna(axis=1, how="all").sort_index(axis=1, ascending=False)
-    # Falls die neueste Spalte fast komplett leer ist (< 4 Werte), als Stub verwerfen
     while not df_clean.empty and int(df_clean.iloc[:, 0].notna().sum()) < 4:
         df_clean = df_clean.iloc[:, 1:]
     return df_clean
@@ -389,7 +634,6 @@ def get_row_val(df: pd.DataFrame, keys: list, col_idx: int):
 
 
 def compute_ev_fallback(mcap_usd: float, bs: pd.DataFrame, fx_rate: float = 1.0):
-    """Berechnet EV = Market Cap + Total Debt - Cash, falls Yahoo info['enterpriseValue'] fehlt."""
     if not mcap_usd or mcap_usd <= 0 or bs is None or bs.empty:
         return None
 
@@ -417,7 +661,6 @@ def compute_ev_fallback(mcap_usd: float, bs: pd.DataFrame, fx_rate: float = 1.0)
 
 
 def calculate_piotroski_9(fin: pd.DataFrame, bs: pd.DataFrame, cf: pd.DataFrame):
-    """Berechnet alle 9 Punkte des klassischen Piotroski F-Scores aus den Jahresberichten."""
     if fin.empty or bs.empty or cf.empty:
         return None
     if len(fin.columns) < 2 or len(bs.columns) < 2 or len(cf.columns) < 2:
@@ -442,23 +685,20 @@ def calculate_piotroski_9(fin: pd.DataFrame, bs: pd.DataFrame, cf: pd.DataFrame)
     if None in (ni_0, ta_0, ta_1, cfo_0) or ta_0 <= 0 or ta_1 <= 0:
         return None
 
-    # 1-4: Profitabilitaet (klassisch nach Piotroski)
-    if ni_0 > 0:  # 1. ROA > 0
+    if ni_0 > 0:
         score += 1
-    if ni_1 is not None and (ni_0 / ta_0) > (ni_1 / ta_1):  # 2. Delta ROA > 0
+    if ni_1 is not None and (ni_0 / ta_0) > (ni_1 / ta_1):
         score += 1
-    if cfo_0 > 0:  # 3. OCF > 0
+    if cfo_0 > 0:
         score += 1
-    if cfo_0 > ni_0:  # 4. Accruals (OCF > Net Income)
+    if cfo_0 > ni_0:
         score += 1
 
-    # 5: Verschuldungsgrad (Long Term Debt / Assets gesunken oder 0)
     ltd_0 = get_row_val(bs, ["Long Term Debt", "Long Term Debt And Capital Lease Obligation"], 0) or 0.0
     ltd_1 = get_row_val(bs, ["Long Term Debt", "Long Term Debt And Capital Lease Obligation"], 1) or 0.0
     if (ltd_0 / ta_0) <= (ltd_1 / ta_1):
         score += 1
 
-    # 6: Liquiditaet (Current Ratio gestiegen)
     ca_0 = get_row_val(bs, ["Current Assets"], 0)
     cl_0 = get_row_val(bs, ["Current Liabilities"], 0)
     ca_1 = get_row_val(bs, ["Current Assets"], 1)
@@ -467,13 +707,11 @@ def calculate_piotroski_9(fin: pd.DataFrame, bs: pd.DataFrame, cf: pd.DataFrame)
         if (ca_0 / cl_0) > (ca_1 / cl_1):
             score += 1
 
-    # 7: Keine Aktienverwaesserung
     sh_0 = get_row_val(bs, ["Ordinary Shares Number", "Share Issued"], 0)
     sh_1 = get_row_val(bs, ["Ordinary Shares Number", "Share Issued"], 1)
     if sh_0 is not None and sh_1 is not None and sh_0 <= sh_1:
         score += 1
 
-    # 8-9: Operative Effizienz (Gross Margin & Asset Turnover gestiegen)
     gp_0 = get_row_val(fin, ["Gross Profit"], 0)
     gp_1 = get_row_val(fin, ["Gross Profit"], 1)
     rev_0 = get_row_val(fin, ["Total Revenue"], 0)
@@ -488,7 +726,6 @@ def calculate_piotroski_9(fin: pd.DataFrame, bs: pd.DataFrame, cf: pd.DataFrame)
 
 
 def calculate_roic(fin: pd.DataFrame, bs: pd.DataFrame):
-    """Berechnet ROIC = NOPAT / Invested Capital in %."""
     ebit = get_row_val(fin, ["EBIT", "Operating Income"], 0)
     if ebit is None:
         return None
@@ -517,10 +754,6 @@ def calculate_roic(fin: pd.DataFrame, bs: pd.DataFrame):
 
 
 def calculate_cagr_and_trend(df_stmt: pd.DataFrame, row_keys: list, allow_2y: bool = False):
-    """
-    Sammelt alle gueltigen (nicht-NaN) Jahreswerte absteigend nach Datum
-    und berechnet die echte 3J-CAGR (optional 2J-Fallback, falls Yahoo <4 Jahre liefert).
-    """
     vals = []
     for idx in range(len(df_stmt.columns)):
         v = get_row_val(df_stmt, row_keys, idx)
@@ -555,10 +788,6 @@ def evaluate_candidate(
     finviz_sector: str,
     allow_2y: bool,
 ):
-    """
-    Prueft alle Basis- und Bilanzkriterien und gibt (ergebnis_dict, ausschlussgrund, info_tags) zurueck.
-    Forward-PE- und Piotroski-Slider werden erst im Anschluss in-memory angewandt.
-    """
     try:
         bundle = fetch_yahoo_bundle(ticker)
     except _TransientFetchError:
@@ -574,13 +803,11 @@ def evaluate_candidate(
     cf = clean_statement_df(bundle["cf"])
     tags = []
 
-    # 1. Market Cap (>= 4B USD) via info -> fast_info -> Finviz
     mcap_raw = info.get("marketCap") or fast_meta.get("market_cap") or (finviz_mcap_b * 1e9 if finviz_mcap_b > 0 else 0)
     mcap_yf_b = float(mcap_raw) / 1e9 if mcap_raw else 0.0
     if mcap_yf_b < 4.0:
         return None, "Market Cap < $4B", tags
 
-    # 2. Historie & Chartsignale (Kurs > SMA-200, 6M-Perf > 0%)
     if hist is None or hist.empty or len(hist) < 220:
         return None, "Kurshistorie < 220 Handelstage", tags
 
@@ -598,7 +825,6 @@ def evaluate_candidate(
     if pd.isna(curr_sma200) or curr_price <= curr_sma200:
         return None, "Kurs <= SMA-200", tags
 
-    # 6M Performance (> 0%) & echte 2Y Performance
     p_6m = float(closes.tail(126).iloc[0])
     perf_6m = ((curr_price - p_6m) / p_6m) * 100.0
     if perf_6m <= 0:
@@ -610,18 +836,15 @@ def evaluate_candidate(
     else:
         perf_2y_str = "N/A (<2J)"
 
-    # RSI 14
     delta = closes.diff()
     gain = delta.clip(lower=0).rolling(window=14).mean()
     loss = -delta.clip(upper=0).rolling(window=14).mean()
     rs = gain / loss.replace(0, 1e-9)
     rsi = float((100.0 - (100.0 / (1.0 + rs))).iloc[-1])
 
-    # Golden Cross in den letzten 40 Handelstagen
     diff_daily = (sma_50 - sma_200).tail(40)
     gc_40d = bool(((diff_daily.shift(1) <= 0) & (diff_daily > 0)).any())
 
-    # Weekly SMA 15 / 30 Check
     weekly_closes = closes.resample("W-FRI").last().dropna()
     weekly_cross = False
     weekly_bullish = False
@@ -634,11 +857,9 @@ def evaluate_candidate(
 
     is_bullish_chart = (curr_price > curr_sma50 > curr_sma200) and (50.0 <= rsi <= 72.0)
 
-    # 3. Jahresabschluesse pruefen
     if fin.empty or bs.empty or cf.empty:
         return None, "Fehlende Bilanzdaten (Yahoo)", tags
 
-    # 4. Operativer Cash Flow (OCF > 0) & EV/OCF (< 35) inkl. EV-Bilanz-Fallback & Waehrungscheck
     ocf = get_row_val(
         cf,
         [
@@ -675,7 +896,6 @@ def evaluate_candidate(
     if ev_ocf >= 35.0:
         return None, "EV/OCF >= 35", tags
 
-    # 5. Umsatz- & Gewinnwachstum (> 5% p.a.)
     rev_cagr, rev_label = calculate_cagr_and_trend(fin, ["Total Revenue"], allow_2y=allow_2y)
     ni_cagr, ni_label = calculate_cagr_and_trend(fin, ["Net Income", "Net Income Common Stockholders"], allow_2y=allow_2y)
     if rev_cagr is None or ni_cagr is None:
@@ -683,17 +903,14 @@ def evaluate_candidate(
     if rev_cagr <= 5.0 or ni_cagr <= 5.0:
         return None, "Umsatz/Gewinn-CAGR <= 5%", tags
 
-    # 6. ROIC (> 15%)
     roic = calculate_roic(fin, bs)
     if roic is None or roic <= 15.0:
         return None, "ROIC <= 15%", tags
 
-    # 7. Piotroski F-Score
     p_score = calculate_piotroski_9(fin, bs, cf)
     if p_score is None:
         return None, "Piotroski nicht berechenbar", tags
 
-    # 8. Finviz Quote Cross-Check fuer Qualifizierte (Forward PE, MCap, Wide-Moat ETF)
     fv_meta = fetch_finviz_quote_meta(ticker)
     fwd_pe_yf = info.get("forwardPE")
     final_fwd_pe = fv_meta["fwd_pe"] if fv_meta["fwd_pe"] is not None else fwd_pe_yf
@@ -706,7 +923,6 @@ def evaluate_candidate(
         diff_pct = abs(mcap_yf_b - fv_mcap_b) / mcap_yf_b * 100.0
         mcap_cross = "✅ Finviz & yf" if diff_pct < 10.0 else f"⚠️ Diff {diff_pct:.0f}%"
 
-    # Status-Text bauen
     signals = []
     if gc_40d:
         signals.append("🌟 Golden Cross (<40d)")
@@ -714,10 +930,9 @@ def evaluate_candidate(
         signals.append("🌟 Weekly SMA 15/30 Cross")
     elif weekly_bullish:
         signals.append("W-SMA 15>30")
-    if is_bullish_chart:
-        status_text = "🟢 BULLISCH: " + (" | ".join(signals) if signals else f"RSI {rsi:.0f}")
-    else:
-        status_text = "⚪ ÜBER SMA200: " + (" | ".join(signals) if signals else f"RSI {rsi:.0f}")
+
+    signal_summary = " | ".join(signals) if signals else f"RSI {rsi:.0f}"
+    status_text = ("🟢 BULLISCH: " if is_bullish_chart else "⚪ ÜBER SMA200: ") + signal_summary
 
     company_name = finviz_company or info.get("shortName", ticker)
     return {
@@ -734,14 +949,94 @@ def evaluate_candidate(
         "6M Perf. (%)": f"+{perf_6m:.1f}%",
         "2Y Perf. (%)": perf_2y_str,
         "Piotroski": f"{p_score}/9",
-        "_piotroski_num": int(p_score),
         "Wide-Moat ETF": fv_meta["moat_etf"],
         "Status": status_text,
+        "_piotroski_num": int(p_score),
+        "_perf_6m_num": float(perf_6m),
+        "_is_bullish": bool(is_bullish_chart),
+        "_signal_short": signal_summary,
     }, None, tags
 
 
+def render_mobile_cards(df_cards: pd.DataFrame):
+    """Rendert schicke Smartphone-Karten inkl. Direkt-Links zu Finviz, Yahoo & TradingView."""
+    cards_html = []
+    for _, row in df_cards.iterrows():
+        ticker = html.escape(str(row["Ticker"]))
+        comp = html.escape(str(row["Unternehmen"]))
+        sector = html.escape(str(row["Sektor"]))
+        mcap = f"${row['Market Cap ($B)']:.1f}B"
+        fpe = f"{row['Forward PE']:.1f}"
+        ev_ocf = f"{row['EV/OCF']:.1f}"
+        roic = f"{row['ROIC (%)']:.1f}%"
+        piot = html.escape(str(row["Piotroski"]))
+        perf_6m = html.escape(str(row["6M Perf. (%)"]))
+        perf_2y = html.escape(str(row["2Y Perf. (%)"]))
+        rev_3j = html.escape(str(row["Umsatz (3J)"]))
+        ni_3j = html.escape(str(row["Earnings (3J)"]))
+        sig = html.escape(str(row.get("_signal_short", "")))
+        is_bull = bool(row.get("_is_bullish", False))
+
+        card_cls = "bullish" if is_bull else "neutral"
+        badge_cls = "status-bull" if is_bull else "status-neut"
+        badge_txt = f"🟢 {sig}" if is_bull else f"⚪ {sig}"
+
+        moat_val = str(row.get("Wide-Moat ETF", "NEIN"))
+        gd_val = str(row.get("Glassdoor 100", "NEIN"))
+        moat_cls = "mini-badge good" if moat_val == "JA" else "mini-badge"
+        gd_cls = "mini-badge good" if gd_val == "JA" else "mini-badge"
+        mcap_chk = html.escape(str(row.get("MCap Check", "")))
+
+        gf_html = ""
+        if "Piotroski (GuruFocus)" in row and pd.notna(row["Piotroski (GuruFocus)"]):
+            gf_html = f'<span class="mini-badge">GF: {html.escape(str(row["Piotroski (GuruFocus)"]))}</span>'
+
+        card_html = (
+            f'<div class="stock-card {card_cls}">'
+            f'<div class="card-top">'
+            f'<div>'
+            f'<div class="card-ticker-row">'
+            f'<span class="card-ticker">{ticker}</span>'
+            f'<span class="card-sector">{sector}</span>'
+            f'</div>'
+            f'<div class="card-company">{comp}</div>'
+            f'</div>'
+            f'<span class="status-badge {badge_cls}">{badge_txt}</span>'
+            f'</div>'
+            f'<div class="card-metrics">'
+            f'<div class="metric-cell"><div class="metric-lbl">Fwd PE</div><div class="metric-val">{fpe}</div></div>'
+            f'<div class="metric-cell"><div class="metric-lbl">EV/OCF</div><div class="metric-val">{ev_ocf}</div></div>'
+            f'<div class="metric-cell"><div class="metric-lbl">ROIC</div><div class="metric-val">{roic}</div></div>'
+            f'<div class="metric-cell"><div class="metric-lbl">Piotroski</div><div class="metric-val">{piot}</div></div>'
+            f'<div class="metric-cell"><div class="metric-lbl">MCap</div><div class="metric-val">{mcap}</div></div>'
+            f'<div class="metric-cell"><div class="metric-lbl">6M / 2Y</div><div class="metric-val">{perf_6m}</div></div>'
+            f'</div>'
+            f'<div class="growth-row">'
+            f'<div class="growth-pill"><span>Umsatz (3J)</span><strong>{rev_3j}</strong></div>'
+            f'<div class="growth-pill"><span>Gewinn (3J)</span><strong>{ni_3j}</strong></div>'
+            f'</div>'
+            f'<div class="card-footer">'
+            f'<div class="badge-row">'
+            f'<span class="{moat_cls}">🏰 MOAT: {html.escape(moat_val)}</span>'
+            f'<span class="{gd_cls}">🏢 GD26: {html.escape(gd_val)}</span>'
+            f'<span class="mini-badge">2Y: {perf_2y}</span>'
+            f'<span class="mini-badge">{mcap_chk}</span>'
+            f'{gf_html}'
+            f'</div>'
+            f'<div class="ext-links">'
+            f'<a class="ext-link" href="https://finviz.com/quote.ashx?t={ticker}" target="_blank">Finviz ↗</a>'
+            f'<a class="ext-link" href="https://finance.yahoo.com/quote/{ticker}" target="_blank">Yahoo ↗</a>'
+            f'<a class="ext-link" href="https://www.tradingview.com/symbols/{ticker}/" target="_blank">Chart ↗</a>'
+            f'</div>'
+            f'</div>'
+            f'</div>'
+        )
+        cards_html.append(card_html)
+
+    st.markdown("\n".join(cards_html), unsafe_allow_html=True)
+
+
 def prepare_display_dataframe(df_in: pd.DataFrame) -> pd.DataFrame:
-    """Bereinigt Hilfsspalten, Index und Datentypen fuer fehlerfreies Arrow/React-Rendering."""
     drop_cols = [c for c in df_in.columns if c.startswith("_")]
     df_clean = df_in.drop(columns=drop_cols).copy().reset_index(drop=True)
     df_clean.index = pd.RangeIndex(start=1, stop=len(df_clean) + 1, name="Nr.")
@@ -769,11 +1064,6 @@ if fv_error or df_finviz.empty:
         "Es werden bewusst KEINE statischen Beispiel-Aktien als Ersatz angezeigt."
     )
     st.stop()
-
-st.caption(
-    f"Quelle: **{fv_mode}** lieferte **{len(df_finviz)}** US-Kandidaten. "
-    "Prüfe nun streng auf Market Cap ≥ $4B, CAGR > 5%, ROIC > 15%, OCF > 0, EV/OCF < 35, Forward PE und Piotroski F-Score..."
-)
 
 base_qualified = []
 funnel = Counter()
@@ -813,7 +1103,7 @@ for i, (_, fv_row) in enumerate(df_finviz.iterrows()):
 
 progress.empty()
 
-# Slider-Filter (Forward PE & Piotroski) sofort in-memory anwenden
+# Slider-Filter sofort in-memory anwenden
 filtered_results = []
 for row in base_qualified:
     if row["Forward PE"] > max_fwd_pe:
@@ -826,33 +1116,33 @@ for row in base_qualified:
 
 df_final = pd.DataFrame(filtered_results)
 
-# Optionale Zusatzfilter in der Sidebar anwenden
 if not df_final.empty:
     if moat_filter:
         df_final = df_final[df_final["Wide-Moat ETF"] == "JA"]
     if glassdoor_filter:
         df_final = df_final[df_final["Glassdoor 100"] == "JA"]
 
-# Optionaler GuruFocus-Check nur fuer die finalen Treffer
 if validate_gf and not df_final.empty:
     with st.spinner(f"Prüfe GuruFocus Piotroski-Score für {len(df_final)} Finalisten..."):
         df_final["Piotroski (GuruFocus)"] = [
             fetch_gurufocus_piotroski(t) or "Nicht abrufbar" for t in df_final["Ticker"]
         ]
 
-# Metrik-Leiste
-col1, col2, col3, col4 = st.columns(4)
-col1.metric("Qualifizierte Aktien (Live)", f"{len(df_final)} Titel")
-col2.metric("Geprüfte Finviz-Kandidaten", f"{total} ({fv_mode})")
-col3.metric("Max. Forward PE", f"≤ {max_fwd_pe}")
-col4.metric("Min. Piotroski Score", f"≥ {min_piotroski}/9")
+# Responsive 2x2 / 4er KPI-Leiste
+kpi_html = (
+    '<div class="kpi-grid">'
+    f'<div class="kpi-box"><div class="kpi-label">Treffer (Live)</div><div class="kpi-value">{len(df_final)}</div><div class="kpi-sub">Qualifizierte Aktien</div></div>'
+    f'<div class="kpi-box"><div class="kpi-label">Geprüft</div><div class="kpi-value">{total}</div><div class="kpi-sub">{html.escape(fv_mode)}</div></div>'
+    f'<div class="kpi-box"><div class="kpi-label">Max. Fwd PE</div><div class="kpi-value">≤ {max_fwd_pe}</div><div class="kpi-sub">Menü links anpassbar</div></div>'
+    f'<div class="kpi-box"><div class="kpi-label">Min. Piotroski</div><div class="kpi-value">≥ {min_piotroski}/9</div><div class="kpi-sub">Finanzqualität</div></div>'
+    "</div>"
+)
+st.markdown(kpi_html, unsafe_allow_html=True)
 
 # Transparente Screening-Diagnose
 with st.expander("🔎 Screening-Diagnose (Warum sind Kandidaten ausgeschieden?)", expanded=(len(df_final) == 0)):
     if funnel:
-        diag_df = pd.DataFrame(
-            [{"Grund": k, "Anzahl": v} for k, v in funnel.most_common()]
-        )
+        diag_df = pd.DataFrame([{"Grund": k, "Anzahl": v} for k, v in funnel.most_common()])
         st.dataframe(diag_df, hide_index=True, use_container_width=True)
     else:
         st.info("Alle geprüften Kandidaten haben die Basisfilter bestanden.")
@@ -869,9 +1159,31 @@ with st.expander("🔎 Screening-Diagnose (Warum sind Kandidaten ausgeschieden?)
             "ein erneuter Durchlauf oder kleineres Scan-Limit hilft oft sofort."
         )
 
-st.markdown("### 📊 Echte Live-Auslese (100% dynamisch berechnet)")
+# Daumenfreundliche Steuerung fuer Smartphone & Desktop
+ctrl_c1, ctrl_c2, ctrl_c3 = st.columns([1.2, 1.3, 1.5])
+with ctrl_c1:
+    view_mode = st.radio(
+        "Ansicht",
+        options=["📱 Karten (Mobil)", "📊 Tabelle (Desktop)"],
+        horizontal=True,
+        label_visibility="collapsed",
+    )
+with ctrl_c2:
+    sort_by = st.selectbox(
+        "Sortierung",
+        options=[
+            "Market Cap (Größte)",
+            "ROIC % (Höchste)",
+            "EV/OCF (Günstigste)",
+            "Forward PE (Günstigste)",
+            "Piotroski (Beste)",
+            "6M Perf. (Stärkste)",
+        ],
+        label_visibility="collapsed",
+    )
+with ctrl_c3:
+    search = st.text_input("🔍 Suche (Ticker, Firma, Sektor)", "", label_visibility="collapsed", placeholder="🔍 Ticker, Firma oder Sektor...")
 
-search = st.text_input("🔍 Tabelle nach Ticker, Unternehmen oder Sektor filtern:", "")
 if search and not df_final.empty:
     mask = (
         df_final["Ticker"].str.contains(search, case=False, na=False)
@@ -881,18 +1193,31 @@ if search and not df_final.empty:
     df_final = df_final[mask]
 
 if not df_final.empty:
-    df_display = prepare_display_dataframe(df_final)
-    table_key = f"stock_grid_{len(df_display)}_{len(df_display.columns)}_{'_'.join(df_display.columns)}"
+    sort_map = {
+        "Market Cap (Größte)": ("Market Cap ($B)", False),
+        "ROIC % (Höchste)": ("ROIC (%)", False),
+        "EV/OCF (Günstigste)": ("EV/OCF", True),
+        "Forward PE (Günstigste)": ("Forward PE", True),
+        "Piotroski (Beste)": ("_piotroski_num", False),
+        "6M Perf. (Stärkste)": ("_perf_6m_num", False),
+    }
+    s_col, s_asc = sort_map[sort_by]
+    df_final = df_final.sort_values(by=s_col, ascending=s_asc).reset_index(drop=True)
 
-    if simple_table:
-        st.table(df_display)
+    st.markdown(f"### 📊 Live-Auslese ({len(df_final)} Treffer)")
+
+    if view_mode.startswith("📱"):
+        render_mobile_cards(df_final)
     else:
+        df_display = prepare_display_dataframe(df_final)
+        table_key = f"stock_grid_{len(df_display)}_{len(df_display.columns)}_{'_'.join(df_display.columns)}"
         try:
             st.dataframe(df_display, width="stretch", key=table_key)
         except TypeError:
             st.dataframe(df_display, use_container_width=True, key=table_key)
 
-    csv_data = df_display.to_csv(index=True).encode("utf-8")
+    df_export = prepare_display_dataframe(df_final)
+    csv_data = df_export.to_csv(index=True).encode("utf-8")
     st.download_button(
         label="⬇️ Ergebnis als CSV herunterladen",
         data=csv_data,
@@ -900,22 +1225,22 @@ if not df_final.empty:
         mime="text/csv",
     )
 
-    st.success(f"Live-Screening erfolgreich abgeschlossen am {datetime.now().strftime('%d.%m.%Y um %H:%M Uhr')}.")
+    st.caption(f"✅ Live-Screening aktualisiert am {datetime.now().strftime('%d.%m.%Y um %H:%M Uhr')}.")
 else:
     st.warning(
         "0 Aktien aus den geprüften Finviz-Kandidaten haben aktuell ALLE harten Kriterien gleichzeitig bestanden. "
-        "Schau oben in die 'Screening-Diagnose', welches Kriterium aktuell die meisten Titel herausfiltert."
+        "Öffne oben die 'Screening-Diagnose', um den Engpass zu sehen."
     )
 
 # Fußnote
 st.markdown("---")
 st.markdown(
     f"""
-    <div style="font-size: 0.85rem; color: #555;">
+    <div style="font-size: 0.8rem; opacity: 0.78;">
         <p><b>* Hinweise zu den Prüfquellen:</b><br>
-        - <b>Cashflow-Bewertung:</b> Verwendet den Operativen Cash Flow (<b>OCF &gt; 0</b> und <b>EV/OCF &lt; 35</b>; inkl. Bilanz-EV-Fallback &amp; Währungsabgleich).<br>
+        - <b>Cashflow-Bewertung:</b> Operativer Cash Flow (<b>OCF &gt; 0</b>, <b>EV/OCF &lt; 35</b>; inkl. Bilanz-EV-Fallback &amp; Währungsabgleich).<br>
         - <b>Wide-Moat ETF (MOAT):</b> Live-Abfrage der Top-ETF-Halter via Finviz (<code>ticker_etf_holders</code>).<br>
-        - <b>Glassdoor Best Places to Work 2026:</b> Offizielle 2026er-Auszeichnung (<a href="https://www.glassdoor.com/Award/Best-Places-to-Work-LST_KQ0,19.htm" target="_blank">Glassdoor U.S. 2026</a>, Status: {gd_status}).</p>
+        - <b>Glassdoor Best Places to Work 2026:</b> Offizielle 2026er-Auszeichnung (<a href="https://www.glassdoor.com/Award/Best-Places-to-Work-LST_KQ0,19.htm" target="_blank">Glassdoor U.S. 2026</a>, Status: {html.escape(gd_status)}).</p>
     </div>
     """,
     unsafe_allow_html=True,
