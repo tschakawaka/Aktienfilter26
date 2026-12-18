@@ -233,7 +233,7 @@ def _resolve_mcap_order(fscreen) -> str:
 def fetch_finviz_prefiltered(limit: int, relaxed: bool = False):
     """
     Holt dynamisch US-Aktien (exkl. Fonds) von Finviz mit automatischem Overview-Fallback,
-    falls screener.from_url einen Filtercode in einer neueren/aelteren Version ablehnt.
+    falls screener.from_url einen Filtercode ablehnt.
     """
     if relaxed:
         finviz_url = (
@@ -298,6 +298,7 @@ def fetch_finviz_quote_meta(ticker: str) -> dict:
         etf_holders = fq.ticker_etf_holders()
         if isinstance(etf_holders, (list, tuple)):
             meta["moat_etf"] = "JA" if "MOAT" in [str(x).upper() for x in etf_holders] else "NEIN"
+        time.sleep(0.15)
     except Exception:
         pass
     return meta
@@ -306,33 +307,43 @@ def fetch_finviz_quote_meta(ticker: str) -> dict:
 @st.cache_data(ttl=3600)
 def fetch_yahoo_bundle(ticker: str) -> dict:
     """
-    Laedt Yahoo-Finance-Daten mit Retry/Backoff.
-    Wirft _TransientFetchError bei Rate-Limits/Ausfall, damit Fehler NICHT gecacht werden.
+    Laedt Yahoo-Finance-Daten inklusive fast_info (funktioniert oft auch dann, wenn stock.info leer bleibt).
+    Wirft _TransientFetchError bei Totalausfall, damit Fehler NICHT gecacht werden.
     """
     last_err = None
     for attempt in range(2):
         try:
             stock = yf.Ticker(ticker)
             hist = stock.history(period="3y")
-            info = stock.info or {}
 
-            if (hist is None or hist.empty) and not info:
-                raise _TransientFetchError(f"Leere Yahoo-Antwort fuer {ticker}")
+            info = {}
+            try:
+                info = stock.info or {}
+            except Exception:
+                info = {}
+
+            fast_meta = {}
+            try:
+                fi = stock.fast_info
+                fast_meta = {
+                    "market_cap": fi.get("market_cap"),
+                    "currency": fi.get("currency"),
+                }
+            except Exception:
+                fast_meta = {}
 
             fin = stock.financials
             bs = stock.balance_sheet
             cf = stock.cashflow
 
-            if fin is None or fin.empty or bs is None or bs.empty or cf is None or cf.empty:
-                # Kurzer Check, ob es wirklich fehlt oder nur gedrosselt wurde
-                if not info:
-                    raise _TransientFetchError(f"Gedrosselte Bilanzdaten fuer {ticker}")
+            if (hist is None or hist.empty) and not info and (fin is None or fin.empty):
+                raise _TransientFetchError(f"Leere Yahoo-Antwort fuer {ticker}")
 
-            # Kleine Pause nur bei echten Live-Abrufen (nicht bei Cache-Hits)
             time.sleep(0.15)
             return {
                 "info": info,
-                "hist": hist,
+                "fast_meta": fast_meta,
+                "hist": hist if hist is not None else pd.DataFrame(),
                 "fin": fin if fin is not None else pd.DataFrame(),
                 "bs": bs if bs is not None else pd.DataFrame(),
                 "cf": cf if cf is not None else pd.DataFrame(),
@@ -351,6 +362,17 @@ def fetch_yahoo_bundle(ticker: str) -> dict:
     raise _TransientFetchError(str(last_err or "Yahoo Abruffehler"))
 
 
+def clean_statement_df(df: pd.DataFrame) -> pd.DataFrame:
+    """Entfernt leere/Stub-Spalten und sortiert absteigend (Spalte 0 = neuestes gueltiges Jahr)."""
+    if df is None or df.empty:
+        return pd.DataFrame()
+    df_clean = df.dropna(axis=1, how="all").sort_index(axis=1, ascending=False)
+    # Falls die neueste Spalte fast komplett leer ist (< 4 Werte), als Stub verwerfen
+    while not df_clean.empty and int(df_clean.iloc[:, 0].notna().sum()) < 4:
+        df_clean = df_clean.iloc[:, 1:]
+    return df_clean
+
+
 def get_row_val(df: pd.DataFrame, keys: list, col_idx: int):
     if df is None or df.empty or col_idx >= len(df.columns):
         return None
@@ -359,10 +381,39 @@ def get_row_val(df: pd.DataFrame, keys: list, col_idx: int):
         if k in df.index:
             val = df.at[k, col_name]
             if isinstance(val, pd.Series):
-                val = val.dropna().iloc[0] if not val.dropna().empty else None
+                non_na = val.dropna()
+                val = non_na.iloc[0] if not non_na.empty else None
             if pd.notna(val):
                 return float(val)
     return None
+
+
+def compute_ev_fallback(mcap_usd: float, bs: pd.DataFrame, fx_rate: float = 1.0):
+    """Berechnet EV = Market Cap + Total Debt - Cash, falls Yahoo info['enterpriseValue'] fehlt."""
+    if not mcap_usd or mcap_usd <= 0 or bs is None or bs.empty:
+        return None
+
+    total_debt = get_row_val(bs, ["Total Debt"], 0)
+    if total_debt is None:
+        ltd = get_row_val(bs, ["Long Term Debt", "Long Term Debt And Capital Lease Obligation"], 0) or 0.0
+        cur_d = get_row_val(bs, ["Current Debt", "Current Debt And Capital Lease Obligation"], 0) or 0.0
+        total_debt = ltd + cur_d
+
+    cash = (
+        get_row_val(
+            bs,
+            [
+                "Cash Cash Equivalents And Short Term Investments",
+                "Cash And Cash Equivalents",
+                "Cash And Short Term Investments",
+            ],
+            0,
+        )
+        or 0.0
+    )
+
+    ev = mcap_usd + (total_debt - cash) * fx_rate
+    return ev if ev > 0 else None
 
 
 def calculate_piotroski_9(fin: pd.DataFrame, bs: pd.DataFrame, cf: pd.DataFrame):
@@ -379,7 +430,12 @@ def calculate_piotroski_9(fin: pd.DataFrame, bs: pd.DataFrame, cf: pd.DataFrame)
     ta_1 = get_row_val(bs, ["Total Assets"], 1)
     cfo_0 = get_row_val(
         cf,
-        ["Operating Cash Flow", "Cash Flow From Continuing Operating Activities", "Total Cash From Operating Activities"],
+        [
+            "Operating Cash Flow",
+            "Cash Flow From Continuing Operating Activities",
+            "Total Cash From Operating Activities",
+            "Net Cash Provided By Operating Activities",
+        ],
         0,
     )
 
@@ -500,35 +556,37 @@ def evaluate_candidate(
     allow_2y: bool,
 ):
     """
-    Prueft alle Basis- und Bilanzkriterien und gibt (ergebnis_dict, ausschlussgrund) zurueck.
-    Forward-PE- und Piotroski-Slider werden erst im Anschluss in-memory angewandt!
+    Prueft alle Basis- und Bilanzkriterien und gibt (ergebnis_dict, ausschlussgrund, info_tags) zurueck.
+    Forward-PE- und Piotroski-Slider werden erst im Anschluss in-memory angewandt.
     """
     try:
         bundle = fetch_yahoo_bundle(ticker)
     except _TransientFetchError:
-        return None, "Yahoo Rate-Limit / Abruffehler"
+        return None, "Yahoo Rate-Limit / Abruffehler", []
     except Exception:
-        return None, "Yahoo Abruffehler"
+        return None, "Yahoo Abruffehler", []
 
     info = bundle["info"]
+    fast_meta = bundle["fast_meta"]
     hist = bundle["hist"]
-    fin = bundle["fin"]
-    bs = bundle["bs"]
-    cf = bundle["cf"]
+    fin = clean_statement_df(bundle["fin"])
+    bs = clean_statement_df(bundle["bs"])
+    cf = clean_statement_df(bundle["cf"])
+    tags = []
 
-    # 1. Market Cap (>= 4B USD)
-    mcap_yf_raw = info.get("marketCap", 0) or 0
-    mcap_yf_b = mcap_yf_raw / 1e9 if mcap_yf_raw else finviz_mcap_b
+    # 1. Market Cap (>= 4B USD) via info -> fast_info -> Finviz
+    mcap_raw = info.get("marketCap") or fast_meta.get("market_cap") or (finviz_mcap_b * 1e9 if finviz_mcap_b > 0 else 0)
+    mcap_yf_b = float(mcap_raw) / 1e9 if mcap_raw else 0.0
     if mcap_yf_b < 4.0:
-        return None, "Market Cap < $4B"
+        return None, "Market Cap < $4B", tags
 
     # 2. Historie & Chartsignale (Kurs > SMA-200, 6M-Perf > 0%)
     if hist is None or hist.empty or len(hist) < 220:
-        return None, "Kurshistorie < 220 Handelstage"
+        return None, "Kurshistorie < 220 Handelstage", tags
 
     closes = hist["Close"].dropna()
     if len(closes) < 220:
-        return None, "Kurshistorie < 220 Handelstage"
+        return None, "Kurshistorie < 220 Handelstage", tags
 
     curr_price = float(closes.iloc[-1])
     sma_50 = closes.rolling(window=50).mean()
@@ -538,13 +596,13 @@ def evaluate_candidate(
     curr_sma200 = float(sma_200.iloc[-1])
 
     if pd.isna(curr_sma200) or curr_price <= curr_sma200:
-        return None, "Kurs <= SMA-200"
+        return None, "Kurs <= SMA-200", tags
 
     # 6M Performance (> 0%) & echte 2Y Performance
     p_6m = float(closes.tail(126).iloc[0])
     perf_6m = ((curr_price - p_6m) / p_6m) * 100.0
     if perf_6m <= 0:
-        return None, "6M-Performance <= 0%"
+        return None, "6M-Performance <= 0%", tags
 
     if len(closes) >= 504:
         p_2y = float(closes.tail(504).iloc[0])
@@ -576,63 +634,74 @@ def evaluate_candidate(
 
     is_bullish_chart = (curr_price > curr_sma50 > curr_sma200) and (50.0 <= rsi <= 72.0)
 
-    # 3. Jahresabschluesse bereinigen & absteigend nach Datum sortieren
+    # 3. Jahresabschluesse pruefen
     if fin.empty or bs.empty or cf.empty:
-        return None, "Fehlende Bilanzdaten (Yahoo)"
+        return None, "Fehlende Bilanzdaten (Yahoo)", tags
 
-    fin = fin.dropna(axis=1, how="all").sort_index(axis=1, ascending=False)
-    bs = bs.dropna(axis=1, how="all").sort_index(axis=1, ascending=False)
-    cf = cf.dropna(axis=1, how="all").sort_index(axis=1, ascending=False)
-
-    # 4. Operativer Cash Flow (OCF > 0) & EV/OCF (< 35) inkl. Waehrungsabgleich
+    # 4. Operativer Cash Flow (OCF > 0) & EV/OCF (< 35) inkl. EV-Bilanz-Fallback & Waehrungscheck
     ocf = get_row_val(
         cf,
-        ["Operating Cash Flow", "Cash Flow From Continuing Operating Activities", "Total Cash From Operating Activities"],
+        [
+            "Operating Cash Flow",
+            "Cash Flow From Continuing Operating Activities",
+            "Total Cash From Operating Activities",
+            "Net Cash Provided By Operating Activities",
+        ],
         0,
     )
     if ocf is None:
         ocf = info.get("operatingCashflow")
 
-    ev = info.get("enterpriseValue")
-    if ocf is None or ocf <= 0 or not ev or ev <= 0:
-        return None, "OCF <= 0 oder EV fehlt"
+    if ocf is None:
+        return None, "OCF fehlt in Bilanz", tags
+    if ocf <= 0:
+        return None, "OCF <= 0", tags
 
     fin_curr = info.get("financialCurrency")
-    trade_curr = info.get("currency") or "USD"
-    if fin_curr and trade_curr and fin_curr != trade_curr:
-        ocf = ocf * get_fx_rate(fin_curr, trade_curr)
+    trade_curr = info.get("currency") or fast_meta.get("currency") or "USD"
+    fx_rate = get_fx_rate(fin_curr, trade_curr) if (fin_curr and trade_curr and fin_curr != trade_curr) else 1.0
 
-    ev_ocf = ev / ocf
+    ev = info.get("enterpriseValue")
+    if not ev or ev <= 0:
+        ev = compute_ev_fallback(float(mcap_raw), bs, fx_rate=fx_rate)
+        if ev:
+            tags.append("EV per Bilanz-Fallback")
+
+    if not ev or ev <= 0:
+        return None, "EV fehlt / <= 0", tags
+
+    ocf_converted = ocf * fx_rate
+    ev_ocf = ev / ocf_converted
     if ev_ocf >= 35.0:
-        return None, "EV/OCF >= 35"
+        return None, "EV/OCF >= 35", tags
 
     # 5. Umsatz- & Gewinnwachstum (> 5% p.a.)
     rev_cagr, rev_label = calculate_cagr_and_trend(fin, ["Total Revenue"], allow_2y=allow_2y)
     ni_cagr, ni_label = calculate_cagr_and_trend(fin, ["Net Income", "Net Income Common Stockholders"], allow_2y=allow_2y)
     if rev_cagr is None or ni_cagr is None:
-        return None, "Unvollstaendige/negative 3J-Historie"
+        return None, "Unvollstaendige/negative 3J-Historie", tags
     if rev_cagr <= 5.0 or ni_cagr <= 5.0:
-        return None, "Umsatz/Gewinn-CAGR <= 5%"
+        return None, "Umsatz/Gewinn-CAGR <= 5%", tags
 
     # 6. ROIC (> 15%)
     roic = calculate_roic(fin, bs)
     if roic is None or roic <= 15.0:
-        return None, "ROIC <= 15%"
+        return None, "ROIC <= 15%", tags
 
     # 7. Piotroski F-Score
     p_score = calculate_piotroski_9(fin, bs, cf)
     if p_score is None:
-        return None, "Piotroski nicht berechenbar"
+        return None, "Piotroski nicht berechenbar", tags
 
     # 8. Finviz Quote Cross-Check fuer Qualifizierte (Forward PE, MCap, Wide-Moat ETF)
     fv_meta = fetch_finviz_quote_meta(ticker)
     fwd_pe_yf = info.get("forwardPE")
     final_fwd_pe = fv_meta["fwd_pe"] if fv_meta["fwd_pe"] is not None else fwd_pe_yf
     if final_fwd_pe is None or final_fwd_pe <= 0:
-        return None, "Forward PE nicht verfuegbar"
+        return None, "Forward PE nicht verfuegbar", tags
 
     fv_mcap_b = fv_meta["mcap_b"]
-    mcap_cross = "✅ yf"
+    mcap_cross = "✅ yf" if info.get("marketCap") else "✅ Finviz"
     if fv_mcap_b > 0 and mcap_yf_b > 0:
         diff_pct = abs(mcap_yf_b - fv_mcap_b) / mcap_yf_b * 100.0
         mcap_cross = "✅ Finviz & yf" if diff_pct < 10.0 else f"⚠️ Diff {diff_pct:.0f}%"
@@ -668,7 +737,7 @@ def evaluate_candidate(
         "_piotroski_num": int(p_score),
         "Wide-Moat ETF": fv_meta["moat_etf"],
         "Status": status_text,
-    }, None
+    }, None, tags
 
 
 def prepare_display_dataframe(df_in: pd.DataFrame) -> pd.DataFrame:
@@ -708,6 +777,7 @@ st.caption(
 
 base_qualified = []
 funnel = Counter()
+info_notes = Counter()
 progress = st.progress(0.0)
 total = len(df_finviz)
 
@@ -722,13 +792,15 @@ for i, (_, fv_row) in enumerate(df_finviz.iterrows()):
         progress.progress((i + 1) / total)
         continue
 
-    # Vorab-Skip ohne Yahoo-Call, falls Finviz bereits klar < $4B meldet
     if 0 < fv_mcap_b < 4.0:
         funnel["Market Cap < $4B (Vorfilter)"] += 1
         progress.progress((i + 1) / total)
         continue
 
-    res, reject_reason = evaluate_candidate(ticker, fv_mcap_b, fv_comp, fv_sec, allow_2y=allow_2y_fallback)
+    res, reject_reason, tags = evaluate_candidate(ticker, fv_mcap_b, fv_comp, fv_sec, allow_2y=allow_2y_fallback)
+    for t in tags:
+        info_notes[t] += 1
+
     if res is not None:
         norm_comp = normalize_company_name(res["Unternehmen"])
         is_gd = (ticker in GLASSDOOR_2026_TICKERS) or matches_name_set(norm_comp, gd_names)
@@ -761,7 +833,7 @@ if not df_final.empty:
     if glassdoor_filter:
         df_final = df_final[df_final["Glassdoor 100"] == "JA"]
 
-# Optionaler GuruFocus-Check nur fuer die finalen Treffer (spart massiv Zeit)
+# Optionaler GuruFocus-Check nur fuer die finalen Treffer
 if validate_gf and not df_final.empty:
     with st.spinner(f"Prüfe GuruFocus Piotroski-Score für {len(df_final)} Finalisten..."):
         df_final["Piotroski (GuruFocus)"] = [
@@ -784,6 +856,12 @@ with st.expander("🔎 Screening-Diagnose (Warum sind Kandidaten ausgeschieden?)
         st.dataframe(diag_df, hide_index=True, use_container_width=True)
     else:
         st.info("Alle geprüften Kandidaten haben die Basisfilter bestanden.")
+
+    if info_notes.get("EV per Bilanz-Fallback", 0) > 0:
+        st.caption(
+            f"ℹ️ Bei {info_notes['EV per Bilanz-Fallback']} Titeln war Yahoo `info['enterpriseValue']` leer – "
+            "der EV wurde automatisch sauber aus Market Cap + Schulden - Cash berechnet."
+        )
 
     if funnel.get("Yahoo Rate-Limit / Abruffehler", 0) > 0:
         st.warning(
@@ -826,7 +904,7 @@ if not df_final.empty:
 else:
     st.warning(
         "0 Aktien aus den geprüften Finviz-Kandidaten haben aktuell ALLE harten Kriterien gleichzeitig bestanden. "
-        "Schau oben in die 'Screening-Diagnose', welches Kriterium (oder Yahoo-Limit) aktuell die meisten Titel herausfiltert."
+        "Schau oben in die 'Screening-Diagnose', welches Kriterium aktuell die meisten Titel herausfiltert."
     )
 
 # Fußnote
@@ -835,7 +913,7 @@ st.markdown(
     f"""
     <div style="font-size: 0.85rem; color: #555;">
         <p><b>* Hinweise zu den Prüfquellen:</b><br>
-        - <b>Cashflow-Bewertung:</b> Verwendet den Operativen Cash Flow (<b>OCF &gt; 0</b> und <b>EV/OCF &lt; 35</b>; inkl. Währungsabgleich bei ADRs).<br>
+        - <b>Cashflow-Bewertung:</b> Verwendet den Operativen Cash Flow (<b>OCF &gt; 0</b> und <b>EV/OCF &lt; 35</b>; inkl. Bilanz-EV-Fallback &amp; Währungsabgleich).<br>
         - <b>Wide-Moat ETF (MOAT):</b> Live-Abfrage der Top-ETF-Halter via Finviz (<code>ticker_etf_holders</code>).<br>
         - <b>Glassdoor Best Places to Work 2026:</b> Offizielle 2026er-Auszeichnung (<a href="https://www.glassdoor.com/Award/Best-Places-to-Work-LST_KQ0,19.htm" target="_blank">Glassdoor U.S. 2026</a>, Status: {gd_status}).</p>
     </div>
